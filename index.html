@@ -97,11 +97,32 @@ function add(type,o={}){
   const t=TYPES[type];
   const count=bodies.filter(b=>b.type===type).length+1;
   const b=Object.assign({id:nextId++,type,size:t?t.def:1,name:(t?t.n:'Centre')+' '+count,
-    color:t?t.col[(count-1)%t.col.length]:'#8892b8',parent:null,r:0,a:Math.random()*6.283,tilt:0,x:0,y:0,z:0},o);
+    color:t?t.col[(count-1)%t.col.length]:'#8892b8',parent:null,r:0,vx:0,vy:0,vz:0,a:Math.random()*6.283,tilt:0,x:0,y:0,z:0},o);
   bodies.push(b);return b;
 }
-/* Orbits are circular paths around the parent, so systems never fly apart. */
+/* Orbiting bodies follow stable circular paths. Loose bodies (no parent) move under gravity.
+   A strong enough passing body can knock an orbiting one loose. Anything that touches merges. */
+let flashes=[];
+const hitR=b=>b.type==='hole'?b.size*1.2:b.size;
+function related(a,b){ /* true if a is b, or orbits b directly or indirectly */
+  for(let i=0;a&&i<50;i++,a=byId(a.parent))if(a===b)return true;
+  return false;
+}
+function pull(from,x,y,z,size){
+  const dx=from.x-x,dy=from.y-y,dz=from.z-z,d2=dx*dx+dy*dy+dz*dz+size*size;
+  const k=G*mass(from)/(d2*Math.sqrt(d2));
+  return[dx*k,dy*k,dz*k];
+}
 function step(dt){
+  const loose=bodies.filter(b=>!b.parent);
+  if(dt)for(const b of loose){
+    for(const o of bodies){
+      if(o.type==='bary'||b.type==='bary'&&o.parent===b.id||related(o,b))continue;
+      const a=pull(o,b.x,b.y,b.z,o.size);
+      b.vx+=a[0]*dt;b.vy+=a[1]*dt;b.vz+=a[2]*dt;
+    }
+  }
+  if(dt)for(const b of loose){b.x+=b.vx*dt;b.y+=b.vy*dt;b.z+=b.vz*dt}
   const done=new Set();
   const place=b=>{
     if(done.has(b.id))return;done.add(b.id);
@@ -110,11 +131,50 @@ function step(dt){
     place(p);
     const r=Math.max(b.r,minOrbit(p,b));
     b.a+=Math.min(4,Math.sqrt(G*mass(p)/r**3))*dt;
-    b.x=p.x+r*Math.cos(b.a);
-    b.y=p.y+r*Math.sin(b.a)*Math.sin(b.tilt);
-    b.z=p.z+r*Math.sin(b.a)*Math.cos(b.tilt);
+    const x=p.x+r*Math.cos(b.a),y=p.y+r*Math.sin(b.a)*Math.sin(b.tilt),z=p.z+r*Math.sin(b.a)*Math.cos(b.tilt);
+    if(dt){b.vx=(x-b.x)/dt;b.vy=(y-b.y)/dt;b.vz=(z-b.z)/dt}
+    b.x=x;b.y=y;b.z=z;
   };
   bodies.forEach(place);
+  if(dt){knockLoose();collide()}
+}
+function knockLoose(){
+  const intruders=bodies.filter(b=>!b.parent&&b.type!=='bary');
+  for(const b of bodies){
+    const p=b.parent&&byId(b.parent);if(!p)continue;
+    const hold=Math.hypot(...pull(p,b.x,b.y,b.z,0));
+    for(const o of intruders){
+      if(related(b,o)||related(o,b))continue;
+      const a=pull(o,b.x,b.y,b.z,o.size),c=pull(o,p.x,p.y,p.z,o.size);
+      if(Math.hypot(a[0]-c[0],a[1]-c[1],a[2]-c[2])>hold*.5){b.parent=null;break}
+    }
+  }
+}
+function collide(){
+  for(let i=0;i<bodies.length;i++)for(let j=i+1;j<bodies.length;j++){
+    const a=bodies[i],b=bodies[j];
+    if(a.type==='bary'||b.type==='bary')continue;
+    if(Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z)<hitR(a)+hitR(b)){merge(a,b);return collide()}
+  }
+}
+function merge(a,b){
+  /* black holes swallow everything, otherwise the heavier body survives */
+  const rank=o=>(o.type==='hole'?1e12:0)+mass(o);
+  const[big,small]=rank(a)>=rank(b)?[a,b]:[b,a];
+  const m1=mass(big),m2=mass(small),f=m2/(m1+m2);
+  /* a survivor hit hard enough leaves its orbit */
+  if(big.parent===small.id||m2>m1*.25)big.parent=null;
+  if(!big.parent)for(const k of['vx','vy','vz'])big[k]+=(small[k]-big[k])*f;
+  bodies.forEach(c=>{if(c.parent===small.id&&c!==big)c.parent=null});
+  const size=big.type==='hole'?big.size+small.size*.25:Math.cbrt(big.size**3+small.size**3);
+  big.size=Math.round(Math.min(TYPES[big.type].max*2,size)*10)/10;
+  bodies.splice(bodies.indexOf(small),1);
+  bodies=bodies.filter(c=>c.type!=='bary'||bodies.some(d=>d.parent===c.id));
+  flashes.push({x:small.x,y:small.y,z:small.z,size:big.size,t:0});
+  if(following===small)following=big;
+  if(selected===small||selected===big){selected=big;if($('info').classList.contains('open'))select(big)}
+  fillOrbit($('orbit'),+$('orbit').value===small.id?big.id:+$('orbit').value);
+  hint(big.name+' absorbed '+small.name);
 }
 
 /* ---------- camera ---------- */
@@ -222,6 +282,11 @@ function draw(){
     for(const v of lights){const d=(v.b.x-b.x)**2+(v.b.y-b.y)**2+(v.b.z-b.z)**2;if(d<best){best=d;l=v.p}}
     drawBody(b,p,l);
   }
+  for(const e of flashes){
+    const p=project(e.x,e.y,e.z);
+    if(p)glow(p.x,p.y,Math.max(14,e.size*p.k*(2+e.t*8)),'#ffd9a0',1-e.t);
+  }
+  if(fling){ctx.strokeStyle='#9fb2ff';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(fling.x,fling.y);ctx.lineTo(fling.x2,fling.y2);ctx.stroke();disc(fling.x,fling.y,5,'#9fb2ff')}
   ctx.font='11px system-ui';ctx.textAlign='center';
   for(const{b,p}of vis){
     const r=Math.max(2,b.size*p.k);
@@ -239,7 +304,7 @@ function openSheet(id){
 function hint(t){$('hint').textContent=t||''}
 function setPlacing(v){
   placing=v;$('tapPlace').classList.toggle('on',v);
-  hint(v?'Tap space to place a '+TYPES[addType].n.toLowerCase()+'. Tap Add to stop.':'');
+  hint(v?'Tap to place a '+TYPES[addType].n.toLowerCase()+($('orbit').value?'':', or drag to fling it')+'. Tap Add to stop.':'');
 }
 function descendants(b){
   const out=[];const walk=id=>bodies.filter(c=>c.parent===id).forEach(c=>{out.push(c);walk(c.id)});
@@ -247,7 +312,7 @@ function descendants(b){
 }
 function fillOrbit(sel,value,exclude){
   sel.innerHTML='';
-  sel.add(new Option('Nothing (stays put)',''));
+  sel.add(new Option('Nothing (flies free)',''));
   bodies.filter(b=>!exclude||!exclude.includes(b)).forEach(b=>sel.add(new Option(b.name,b.id)));
   sel.value=value&&byId(value)?value:'';
 }
@@ -261,6 +326,7 @@ function setType(type,parent){
   Object.assign($('size'),{min:t.min,max:t.max});$('size').value=t.def;$('sizeTxt').textContent=t.def;
   const want=parent??(type==='planet'||type==='moon'?defaultParent(type):null);
   fillOrbit($('orbit'),want);
+  $('orbit').onchange=()=>placing&&setPlacing(true);
   if(placing)setPlacing(true);
 }
 Object.entries(TYPES).forEach(([k,t])=>{
@@ -273,12 +339,13 @@ function select(b){
   const t=TYPES[b.type];
   $('iName').textContent=b.name;
   $('iSize').disabled=!t;
-  Object.assign($('iSize'),{min:t?t.min:1,max:t?Math.max(t.max,b.size):1});$('iSize').value=b.size;
+  $('iSize').step=b.size%1?.1:1;
+  Object.assign($('iSize'),{min:t?t.min:1,max:t?Math.max(t.max,Math.ceil(b.size)):1});$('iSize').value=b.size;
   $('iSizeTxt').textContent=b.size;
   fillOrbit($('iOrbit'),b.parent,[b,...descendants(b)]);
   $('follow').classList.toggle('on',following===b);
 }
-function createFromPanel(point){
+function createFromPanel(point,vel){
   if(bodies.length>=300){hint('Limit of 300 objects reached.');return}
   const parent=byId(+$('orbit').value);
   const o={size:+$('size').value,tilt:+$('tilt').value*DEG,parent:parent?.id??null};
@@ -292,14 +359,16 @@ function createFromPanel(point){
       o.r=outer+o.size+(addType==='moon'?5:30);
     }
   }else{
-    const q=point||{x:cam.x+(Math.random()-.5)*cam.dist*.25,y:0,z:cam.z+(Math.random()-.5)*cam.dist*.25};
+    const edge=Math.max(0,...bodies.map(b=>Math.hypot(b.x,b.z)+b.size))+80,ang=Math.random()*6.283;
+    const q=point||(bodies.length?{x:edge*Math.cos(ang),y:0,z:edge*Math.sin(ang)}:{x:cam.x,y:0,z:cam.z});
     o.x=q.x;o.y=q.y;o.z=q.z;
   }
+  if(vel)Object.assign(o,vel);
   const b=add(addType,o);step(0);
   fillOrbit($('orbit'),parent?.id);
   hint('Added '+b.name+(parent?' orbiting '+parent.name:''));
 }
-function clearAll(){bodies=[];selected=following=null;setPlacing(false);openSheet();fillOrbit($('orbit'))}
+function clearAll(){bodies=[];flashes=[];selected=following=null;setPlacing(false);openSheet();fillOrbit($('orbit'))}
 
 const PRESETS={
   solar(){
@@ -380,7 +449,7 @@ $('zout').onclick=()=>zoom(1/.75);
 $('home').onclick=fit;
 
 /* ---------- touch and mouse ---------- */
-const pts=new Map();let moved=0,multi=false;
+const pts=new Map();let moved=0,multi=false,fling=null;
 function pan(dx,dy){
   following=null;$('follow').classList.remove('on');
   const k=cam.dist/F,c=Math.cos(cam.yaw),s=Math.sin(cam.yaw),up=dy*k;
@@ -390,7 +459,8 @@ function pan(dx,dy){
 }
 cv.addEventListener('pointerdown',e=>{
   cv.setPointerCapture(e.pointerId);
-  if(!pts.size){moved=0;multi=false}else multi=true;
+  if(!pts.size){moved=0;multi=false;fling=placing&&!$('orbit').value?{x:e.clientX,y:e.clientY,x2:e.clientX,y2:e.clientY}:null}
+  else{multi=true;fling=null}
   pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
 });
 cv.addEventListener('pointermove',e=>{
@@ -398,7 +468,8 @@ cv.addEventListener('pointermove',e=>{
   const n={x:e.clientX,y:e.clientY},dx=n.x-o.x,dy=n.y-o.y;
   moved+=Math.hypot(dx,dy);
   if(pts.size===1){
-    if(moved>6){
+    if(fling){fling.x2=n.x;fling.y2=n.y}
+    else if(moved>6){
       if(look){cam.wantPitch=cam.wantYaw=null;cam.yaw+=dx*.006;cam.pitch=Math.max(-89*DEG,Math.min(89*DEG,cam.pitch+dy*.006))}
       else pan(dx,dy);
     }
@@ -411,7 +482,16 @@ cv.addEventListener('pointermove',e=>{
   pts.set(e.pointerId,n);
 });
 function up(e){
-  if(!pts.delete(e.pointerId)||pts.size||multi||moved>8||e.type==='pointercancel')return;
+  const f=fling;
+  if(!pts.delete(e.pointerId)||pts.size)return;
+  fling=null;
+  if(multi||e.type==='pointercancel')return;
+  if(f&&moved>8){
+    const flat={x:0,y:0,z:0},p=unproject(f.x,f.y,flat,0),q=unproject(e.clientX,e.clientY,flat,0);
+    if(p&&q)createFromPanel(p,{vx:(q.x-p.x)*.6,vy:0,vz:(q.z-p.z)*.6});
+    return;
+  }
+  if(moved>8)return;
   const x=e.clientX,y=e.clientY;
   if(placing){
     const parent=byId(+$('orbit').value);
@@ -440,7 +520,10 @@ addEventListener('resize',resize);
 let last=performance.now();
 function loop(now){
   const dt=Math.min(.05,(now-last)/1000);last=now;
-  if(!paused){step(dt*speed);bodies.forEach(b=>{if(b.type==='pulsar')b.spin=(b.spin||0)+dt*5*Math.min(speed,2)})}
+  if(!paused){
+    const n=Math.ceil(dt*speed*120);
+    for(let i=0;i<n;i++)step(dt*speed/n);
+    flashes.forEach(e=>e.t+=dt*1.5);flashes=flashes.filter(e=>e.t<1);bodies.forEach(b=>{if(b.type==='pulsar')b.spin=(b.spin||0)+dt*5*Math.min(speed,2)})}
   if(cam.wantPitch!==null){cam.pitch+=(cam.wantPitch-cam.pitch)*.15;if(Math.abs(cam.wantPitch-cam.pitch)<.002){cam.pitch=cam.wantPitch;cam.wantPitch=null}}
   if(cam.wantYaw!==null){cam.yaw+=(cam.wantYaw-cam.yaw)*.15;if(Math.abs(cam.wantYaw-cam.yaw)<.002){cam.yaw=cam.wantYaw;cam.wantYaw=null}}
   if(following){cam.x=following.x;cam.y=following.y;cam.z=following.z}
