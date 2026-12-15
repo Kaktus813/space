@@ -52,6 +52,7 @@ label{display:block;font-size:12px;color:#aab4d6}
   <div class="row"><button data-preset="solar">☀️ Solar System</button><button data-preset="binary">✨ Binary stars</button></div>
   <div class="row"><button data-preset="hole">🕳️ Black hole</button><button data-preset="pulsar">📡 Pulsar system</button></div>
   <div class="row"><button id="tOrbits" class="on">Orbit lines</button><button id="tLabels" class="on">Names</button></div>
+  <div class="row"><button id="tReal">⚛️ Realistic physics</button></div>
 </div>
 
 <div class="sheet" id="info">
@@ -102,8 +103,8 @@ function add(type,o={}){
 }
 /* Orbiting bodies follow stable circular paths. Loose bodies (no parent) move under gravity.
    A strong enough passing body can knock an orbiting one loose. Anything that touches merges. */
-let flashes=[];
-const hitR=b=>b.type==='hole'?b.size*1.2:b.size;
+let flashes=[],realistic=false,tick=0;
+const hitR=b=>(b.type==='hole'?b.size*1.2:b.size)*(realistic?REAL.hit:1);
 function related(a,b){ /* true if a is b, or orbits b directly or indirectly */
   for(let i=0;a&&i<50;i++,a=byId(a.parent))if(a===b)return true;
   return false;
@@ -114,6 +115,7 @@ function pull(from,x,y,z,size){
   return[dx*k,dy*k,dz*k];
 }
 function step(dt){
+  if(realistic&&dt)return nbody(dt);
   const loose=bodies.filter(b=>!b.parent);
   if(dt)for(const b of loose){
     for(const o of bodies){
@@ -138,6 +140,91 @@ function step(dt){
   bodies.forEach(place);
   if(dt){knockLoose();collide()}
 }
+/* ---------- realistic mode: every body pulls on every other body ---------- */
+const REAL={hit:.8,kp:.25,km:.05,G:10}; /* tuned so the presets stay together for a long while */
+const gm=b=>b.type==='bary'?0:b.type==='planet'?mass(b)*REAL.kp:b.type==='moon'?mass(b)*REAL.km:mass(b);
+function acc(){
+  for(const b of bodies)b.ax=b.ay=b.az=0;
+  for(let i=0;i<bodies.length;i++){
+    const a=bodies[i],ma=gm(a);
+    for(let j=i+1;j<bodies.length;j++){
+      const b=bodies[j],mb=gm(b);
+      const dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z,s=.4*(a.size+b.size);
+      const d2=dx*dx+dy*dy+dz*dz+s*s,k=G*REAL.G/(d2*Math.sqrt(d2));
+      a.ax+=dx*k*mb;a.ay+=dy*k*mb;a.az+=dz*k*mb;
+      b.ax-=dx*k*ma;b.ay-=dy*k*ma;b.az-=dz*k*ma;
+    }
+  }
+}
+function nbody(dt){ /* leapfrog: half drift, kick, half drift */
+  for(const b of bodies){b.x+=b.vx*dt/2;b.y+=b.vy*dt/2;b.z+=b.vz*dt/2}
+  acc();
+  for(const b of bodies){b.vx+=b.ax*dt;b.vy+=b.ay*dt;b.vz+=b.az*dt;b.x+=b.vx*dt/2;b.y+=b.vy*dt/2;b.z+=b.vz*dt/2}
+  collide();
+}
+/* Turn "orbits X" into real velocities: the speed that makes a circle under the actual
+   pull on the body (planets, tides and all), added to its parent's velocity. */
+function release(fix){
+  const kids=bodies.filter(b=>b.parent&&byId(b.parent));
+  if(!kids.length)return;
+  acc();
+  const root=b=>{while(b.parent&&byId(b.parent))b=byId(b.parent);return b};
+  const rootV=new Map(bodies.map(b=>[b,[b.vx,b.vy,b.vz]]));
+  const done=new Set();
+  const go=b=>{
+    if(done.has(b))return;done.add(b);
+    const p=byId(b.parent);if(!p)return;
+    if(p.parent)go(p);
+    const dx=b.x-p.x,dy=b.y-p.y,dz=b.z-p.z,r=Math.hypot(dx,dy,dz)||1;
+    const f=p.type==='bary'?0:1;
+    const ain=-((b.ax-f*p.ax)*dx+(b.ay-f*p.ay)*dy+(b.az-f*p.az)*dz)/r;
+    const v=Math.sqrt(Math.max(0,ain)*r),t=[-Math.sin(b.a),Math.cos(b.a)*Math.sin(b.tilt),Math.cos(b.a)*Math.cos(b.tilt)];
+    b.vx=p.vx+t[0]*v;b.vy=p.vy+t[1]*v;b.vz=p.vz+t[2]*v;
+  };
+  kids.forEach(go);
+  if(fix){ /* keep each system's centre of mass where its main body was */
+    const groups=new Map();
+    for(const b of bodies){const r=root(b);if(!groups.has(r))groups.set(r,[]);groups.get(r).push(b)}
+    for(const[r,g]of groups){
+      if(g.length<2)continue;
+      let M=0,P=[0,0,0];
+      for(const b of g){const m=gm(b);M+=m;P[0]+=m*b.vx;P[1]+=m*b.vy;P[2]+=m*b.vz}
+      if(!M)continue;
+      const w=rootV.get(r),d=[P[0]/M-w[0],P[1]/M-w[1],P[2]/M-w[2]];
+      for(const b of g){b.vx-=d[0];b.vy-=d[1];b.vz-=d[2]}
+    }
+  }
+  bodies.forEach(b=>b.parent=null);
+  bodies=bodies.filter(b=>b.type!=='bary');
+  fillOrbit($('orbit'),+$('orbit').value||null);
+}
+/* Going back to stable mode: attach each body to whatever it is bound to and dominated by. */
+function settle(){
+  for(const b of bodies)b.parent=null;
+  const heavy=bodies.slice().sort((a,b)=>gm(b)-gm(a));
+  for(const b of bodies){
+    const mb=gm(b);
+    const cands=bodies.filter(o=>o!==b&&gm(o)>mb).sort((x,y)=>gm(x)-gm(y));
+    let pick=null;
+    for(const o of cands){
+      const d=Math.hypot(b.x-o.x,b.y-o.y,b.z-o.z)||1;
+      const v2=(b.vx-o.vx)**2+(b.vy-o.vy)**2+(b.vz-o.vz)**2;
+      if(.5*v2-G*REAL.G*(gm(o)+gm(b))/d>=0)continue;
+      const S=heavy.find(h=>h!==o&&h!==b);
+      if(S&&gm(S)>gm(o)){
+        const D=Math.hypot(o.x-S.x,o.y-S.y,o.z-S.z)||1;
+        if(gm(o)/(d*d)<2*gm(S)*d/D**3)continue;
+      }
+      pick=o;break;
+    }
+    if(pick){
+      const dx=b.x-pick.x,dy=b.y-pick.y,dz=b.z-pick.z;
+      b.parent=pick.id;b.r=Math.hypot(dx,dy,dz);b.tilt=Math.atan2(dy,dz);b.a=Math.atan2(Math.hypot(dy,dz),dx);
+    }
+  }
+  step(0);
+}
+
 function knockLoose(){
   const intruders=bodies.filter(b=>!b.parent&&b.type!=='bary');
   for(const b of bodies){
@@ -165,6 +252,7 @@ function merge(a,b){
   /* a survivor hit hard enough leaves its orbit */
   if(big.parent===small.id||m2>m1*.25)big.parent=null;
   if(!big.parent)for(const k of['vx','vy','vz'])big[k]+=(small[k]-big[k])*f;
+  if(realistic)for(const k of['x','y','z'])big[k]+=(small[k]-big[k])*f;
   bodies.forEach(c=>{if(c.parent===small.id&&c!==big)c.parent=null});
   const size=big.type==='hole'?big.size+small.size*.25:Math.cbrt(big.size**3+small.size**3);
   big.size=Math.round(Math.min(TYPES[big.type].max*2,size)*10)/10;
@@ -275,6 +363,16 @@ function draw(){
     }
     ctx.stroke();
   }
+  if(realistic&&showOrbits){
+    ctx.lineWidth=1.2;ctx.globalAlpha=.45;
+    for(const b of bodies){
+      const t=b.trail;if(!t||t.length<2)continue;
+      ctx.strokeStyle=b.type==='hole'?'#ff8c32':b.color;ctx.beginPath();let pen=false;
+      for(const q of t){const p=project(q[0],q[1],q[2]);if(!p){pen=false;continue}pen?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y);pen=true}
+      ctx.stroke();
+    }
+    ctx.globalAlpha=1;
+  }
   const vis=bodies.map(b=>({b,p:project(b.x,b.y,b.z)})).filter(v=>v.p).sort((a,b)=>b.p.d-a.p.d);
   const lights=vis.filter(v=>v.b.type==='star'||v.b.type==='pulsar');
   for(const{b,p}of vis){
@@ -364,16 +462,18 @@ function createFromPanel(point,vel){
     o.x=q.x;o.y=q.y;o.z=q.z;
   }
   if(vel)Object.assign(o,vel);
-  const b=add(addType,o);step(0);
+  const b=add(addType,o);step(0);if(realistic)release(false);
   fillOrbit($('orbit'),parent?.id);
   hint('Added '+b.name+(parent?' orbiting '+parent.name:''));
 }
 function clearAll(){bodies=[];flashes=[];selected=following=null;setPlacing(false);openSheet();fillOrbit($('orbit'))}
 
+const REALR={Mercury:200,Venus:310,Earth:450,Mars:620,Jupiter:1000,Saturn:1600,Uranus:2350,Neptune:3200};
+const R=(plain,wide)=>realistic?wide:plain; /* real gravity needs more room between orbits */
 const PRESETS={
   solar(){
     const sun=add('star',{name:'Sun',size:28,color:'#ffd35a'});
-    const P=(name,r,size,color,extra)=>add('planet',{name,r,size,color,parent:sun.id,...extra});
+    const P=(name,r,size,color,extra)=>add('planet',{name,r:realistic?REALR[name]:r,size,color,parent:sun.id,...extra});
     const M=(p,name,r,size,color='#cfd3dc')=>add('moon',{name,r,size,color,parent:p.id});
     P('Mercury',55,3,'#b5a89a');P('Venus',85,5,'#e8c47a');
     M(P('Earth',125,5,'#4f9dff'),'Moon',14,1.6);
@@ -384,27 +484,27 @@ const PRESETS={
   },
   binary(){
     const c=add('bary',{name:'Centre',m:3000});
-    const A=add('star',{name:'Star A',size:22,color:'#ffd35a',parent:c.id,r:60,a:0});
-    add('star',{name:'Star B',size:16,color:'#ff8a5a',parent:c.id,r:60,a:Math.PI});
-    add('planet',{name:'Tatooine',size:6,color:'#e0b070',parent:c.id,r:190});
-    add('planet',{name:'Outer world',size:10,color:'#7fb8ff',parent:c.id,r:300,tilt:12*DEG});
-    add('moon',{name:'Ember',size:2,parent:A.id,r:32});
+    const A=add('star',{name:'Star A',size:22,color:'#ffd35a',parent:c.id,r:R(60,62),a:0});
+    add('star',{name:'Star B',size:16,color:'#ff8a5a',parent:c.id,r:R(60,118),a:Math.PI});
+    add('planet',{name:'Tatooine',size:6,color:'#e0b070',parent:c.id,r:R(190,400)});
+    add('planet',{name:'Outer world',size:10,color:'#7fb8ff',parent:c.id,r:R(300,620),tilt:12*DEG});
+    add('moon',{name:'Ember',size:2,parent:A.id,r:R(32,30)});
   },
   hole(){
     const h=add('hole',{name:'Black hole',size:30});
     for(let i=0;i<4;i++){
-      const s=add('star',{name:'S'+(i+1),size:11+i*2,color:TYPES.star.col[i+1],parent:h.id,r:140+i*85,tilt:(i*17-20)*DEG});
+      const s=add('star',{name:'S'+(i+1),size:11+i*2,color:TYPES.star.col[i+1],parent:h.id,r:R(140+i*85,[230,500,1000,1900][i]),tilt:(i*17-20)*DEG});
       if(i===2)add('planet',{name:'Survivor',size:4,parent:s.id,r:30});
     }
   },
   pulsar(){
     const p=add('pulsar',{name:'PSR B1257+12',size:9});
-    add('planet',{name:'Draugr',size:3,color:'#9a8f88',parent:p.id,r:70});
-    add('planet',{name:'Poltergeist',size:7,color:'#7fd1c0',parent:p.id,r:125,tilt:6*DEG});
-    add('planet',{name:'Phobetor',size:7,color:'#b78cff',parent:p.id,r:170});
+    add('planet',{name:'Draugr',size:3,color:'#9a8f88',parent:p.id,r:R(70,90)});
+    add('planet',{name:'Poltergeist',size:7,color:'#7fd1c0',parent:p.id,r:R(125,175),tilt:6*DEG});
+    add('planet',{name:'Phobetor',size:7,color:'#b78cff',parent:p.id,r:R(170,270)});
   }
 };
-function load(name){clearAll();PRESETS[name]();step(0);fit()}
+function load(name){clearAll();PRESETS[name]();step(0);if(realistic)release(true);fit()}
 
 const toggleSheet=id=>{const open=!$(id).classList.contains('open');setPlacing(false);selected=null;openSheet(open?id:null)};
 $('bAdd').onclick=()=>{
@@ -423,6 +523,11 @@ $('bLook').onclick=()=>{
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{openSheet();selected=null});
 document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{load(b.dataset.preset);openSheet()});
 $('tOrbits').onclick=e=>{showOrbits=!showOrbits;e.target.classList.toggle('on',showOrbits)};
+$('tReal').onclick=e=>{
+  if(realistic){settle();realistic=false;hint('Stable orbits on.')}
+  else{realistic=true;release(true);hint('Realistic physics on: everything pulls on everything.')}
+  bodies.forEach(b=>b.trail=null);e.target.classList.toggle('on',realistic);
+};
 $('tLabels').onclick=e=>{showLabels=!showLabels;e.target.classList.toggle('on',showLabels)};
 $('size').oninput=e=>$('sizeTxt').textContent=e.target.value;
 $('tilt').oninput=e=>$('tiltTxt').textContent=e.target.value+'°';
@@ -433,7 +538,7 @@ $('iOrbit').onchange=e=>{
   const b=selected,p=byId(+e.target.value);if(!b)return;
   b.parent=p?.id??null;
   if(p){const dx=b.x-p.x,dz=b.z-p.z;b.r=Math.max(minOrbit(p,b),Math.hypot(dx,b.y-p.y,dz));b.a=Math.atan2(dz,dx)}
-  step(0);
+  step(0);if(realistic)release(false);
 };
 $('follow').onclick=()=>{following=following===selected?null:selected;$('follow').classList.toggle('on',!!following)};
 $('addChild').onclick=()=>{const p=selected;openSheet('add');setType(p.type==='planet'?'moon':'planet',p.id)};
@@ -521,8 +626,9 @@ let last=performance.now();
 function loop(now){
   const dt=Math.min(.05,(now-last)/1000);last=now;
   if(!paused){
-    const n=Math.ceil(dt*speed*120);
+    const n=Math.min(60,Math.ceil(dt*speed*120));
     for(let i=0;i<n;i++)step(dt*speed/n);
+    if(realistic&&++tick%3===0)for(const b of bodies){const t=b.trail||(b.trail=[]);t.push([b.x,b.y,b.z]);if(t.length>90)t.shift()}
     flashes.forEach(e=>e.t+=dt*1.5);flashes=flashes.filter(e=>e.t<1);bodies.forEach(b=>{if(b.type==='pulsar')b.spin=(b.spin||0)+dt*5*Math.min(speed,2)})}
   if(cam.wantPitch!==null){cam.pitch+=(cam.wantPitch-cam.pitch)*.15;if(Math.abs(cam.wantPitch-cam.pitch)<.002){cam.pitch=cam.wantPitch;cam.wantPitch=null}}
   if(cam.wantYaw!==null){cam.yaw+=(cam.wantYaw-cam.yaw)*.15;if(Math.abs(cam.wantYaw-cam.yaw)<.002){cam.yaw=cam.wantYaw;cam.wantYaw=null}}
